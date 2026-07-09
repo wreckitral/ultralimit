@@ -137,3 +137,32 @@ func (tb *TokenBucket) Limit(ctx context.Context) (time.Duration, error) {
 func (tb *TokenBucket) Reset(ctx context.Context) error {
 	return tb.backend.Reset(ctx)
 }
+
+// TokenBucketInMemory is the in-memory implementation of TokenBucketStateBackend
+// in-memory implementation wont survive restarts or failures
+type TokenBucketInMemory struct {
+	state TokenBucketState
+}
+
+func NewTokenBucketInMemory() *TokenBucketInMemory {
+	return &TokenBucketInMemory{}
+}
+
+func (tb *TokenBucketInMemory) State(ctx context.Context) (TokenBucketState, error) {
+	return tb.state, ctx.Err()
+}
+
+func (tb *TokenBucketInMemory) SetState(ctx context.Context, state TokenBucketState) error {
+	tb.state = state
+
+	return ctx.Err()
+}
+
+func (tb *TokenBucketInMemory) Reset(ctx context.Context) error {
+	state := TokenBucketState{
+		Last:      0,
+		Available: 0,
+	}
+
+	return tb.SetState(ctx, state)
+}
