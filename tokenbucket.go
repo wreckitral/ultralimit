@@ -2,8 +2,13 @@ package ultralimit
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"sync"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 type TokenBucketState struct {
@@ -165,4 +170,102 @@ func (tb *TokenBucketInMemory) Reset(ctx context.Context) error {
 	}
 
 	return tb.SetState(ctx, state)
+}
+
+func redisKey(prefix, key string) string {
+	return fmt.Sprintf("{%s}%s", prefix, key)
+}
+
+type tokenBucketRedisItem struct {
+	State   TokenBucketState `json:"state"`
+	Version int64            `json:"version"`
+}
+
+type TokenBucketRedis struct {
+	client      redis.UniversalClient
+	prefix      string
+	ttl         time.Duration
+	raceCheck   bool
+	lastVersion int64
+}
+
+func NewTokenBucketRedis(client redis.UniversalClient, prefix string, ttl time.Duration, raceCheck bool) *TokenBucketRedis {
+	return &TokenBucketRedis{
+		client:    client,
+		prefix:    prefix,
+		ttl:       ttl,
+		raceCheck: raceCheck,
+	}
+}
+
+func (tb *TokenBucketRedis) State(ctx context.Context) (TokenBucketState, error) {
+	if tb.raceCheck {
+		tb.lastVersion = 0
+	}
+
+	key := redisKey(tb.prefix, "state")
+	value, err := tb.client.Get(ctx, key).Result()
+	if errors.Is(err, redis.Nil) {
+		return TokenBucketState{}, nil
+	}
+	if err != nil {
+		return TokenBucketState{}, fmt.Errorf("failed to get state from redis: %w", err)
+	}
+
+	var item tokenBucketRedisItem
+	if err := json.Unmarshal([]byte(value), &item); err != nil {
+		return TokenBucketState{}, fmt.Errorf("failed to unmarshal state from redis: %w", err)
+	}
+
+	if tb.raceCheck {
+		tb.lastVersion = item.Version
+	}
+
+	return item.State, nil
+}
+
+func (tb *TokenBucketRedis) SetState(ctx context.Context, state TokenBucketState) error {
+	key := redisKey(tb.prefix, "state")
+	item := tokenBucketRedisItem{State: state, Version: tb.lastVersion + 1}
+
+	value, err := json.Marshal(item)
+	if err != nil {
+		return fmt.Errorf("failed to marshal state: %w", err)
+	}
+
+	if !tb.raceCheck {
+		if err := tb.client.Set(ctx, key, value, tb.ttl).Err(); err != nil {
+			return fmt.Errorf("failed to save state to redis: %w", err)
+		}
+		return nil
+	}
+
+	setCall := `redis.call('set', KEYS[1], ARGV[1], 'PX', ARGV[3])`
+	if tb.ttl == 0 {
+		setCall = `redis.call('set', KEYS[1], ARGV[1])`
+	}
+	script := fmt.Sprintf(`
+	local current = redis.call('get', KEYS[1])
+	if current then
+	local data = cjson.decode(current)
+	if data.version > tonumber(ARGV[2]) then
+	return 'RACE_CONDITION'
+	end
+	end
+	%s
+	return 'OK'
+	`, setCall)
+
+	result, err := tb.client.Eval(ctx, script, []string{key}, value, tb.lastVersion, int64(tb.ttl/time.Millisecond)).Result()
+	if err != nil {
+		return fmt.Errorf("failed to save state to redis: %w", err)
+	}
+	if result == "RACE_CONDITION" {
+		return ErrRaceCondition
+	}
+	return nil
+}
+
+func (tb *TokenBucketRedis) Reset(ctx context.Context) error {
+	return tb.SetState(ctx, TokenBucketState{Last: 0, Available: 0})
 }
